@@ -1,0 +1,96 @@
+# LOCAL DESIGN ONLY: never submitted or run. Compiler bootstrap is not implemented/approved.
+name: Source-free MQL feasibility
+on:
+  workflow_dispatch:
+    inputs:
+      owner_approved:
+        description: Separate owner approval for this exact source-free run
+        type: boolean
+        default: false
+        required: true
+      mode:
+        description: Acquisition only does not compile or install
+        type: choice
+        options: [acquire_only, compile]
+        default: acquire_only
+permissions: {}
+concurrency:
+  group: source-free-mql-pilot
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: ${{ inputs.owner_approved && github.event.repository.private == false }}
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Source-free environment and installer metadata only
+        if: ${{ inputs.mode == 'acquire_only' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'mql-evidence'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $uri = 'https://download.terminal.free/cdn/web/metaquotes.ltd/mt5/mt5setup.exe?utm_campaign=download&utm_source=www.metatrader5.com'
+          $exe = Join-Path $env:RUNNER_TEMP 'vendor-mt5setup.exe'
+          # Reject redirects: new vendor endpoints require review, never silent trust expansion.
+          Invoke-WebRequest -Uri $uri -OutFile $exe -MaximumRedirection 0 -TimeoutSec 90
+          $sig = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?i)MetaQuotes') {
+            throw 'STOP_UNVERIFIED_VENDOR_SIGNATURE'
+          }
+          @{
+            status='ACQUISITION_ONLY_NOT_COMPILED'; source_url=$uri;
+            installer_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;
+            signer=$sig.SignerCertificate.Subject; thumbprint=$sig.SignerCertificate.Thumbprint;
+            file_version=(Get-Item -LiteralPath $exe).VersionInfo.FileVersion;
+            image=$env:ImageVersion; image_os=$env:ImageOS;
+            windows=[Environment]::OSVersion.VersionString; utc=[DateTime]::UtcNow.ToString('o');
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            workflow_sha=$env:GITHUB_SHA; compile='NOT_TESTED'; runtime='NOT_TESTED'
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'acquisition.json') -Encoding utf8
+          # No execution, no installer upload, no acceptance of licence by this step.
+      - name: Compile readiness gate
+        if: ${{ inputs.mode == 'compile' }}
+        run: |
+          # Missing intentionally: accepted official-toolchain bootstrap and script staging.
+          # Fresh windows-2022 does not contain these approved files.
+          $tool = Join-Path $env:RUNNER_TEMP 'mql-approved'
+          $script = Join-Path $tool 'Compile-Smoke.ps1'
+          $approval = Join-Path $tool 'approval.json'
+          if (!(Test-Path -LiteralPath $script) -or !(Test-Path -LiteralPath $approval)) {
+            throw 'STOP_TOOLCHAIN_NOT_PREPARED: bootstrap approval is a prerequisite, not an input toggle'
+          }
+          $gate = Get-Content -LiteralPath $approval -Raw | ConvertFrom-Json
+          if (!$gate.compile_script_sha256 -or
+              (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $gate.compile_script_sha256) {
+            throw 'STOP_COMPILE_SCRIPT_IDENTITY'
+          }
+          & $script
+      - name: Seal small evidence only
+        id: seal
+        if: ${{ always() }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'mql-evidence'
+          if (Test-Path -LiteralPath $out) {
+            $files = @(Get-ChildItem -LiteralPath $out -File)
+            if (($files | Measure-Object Length -Sum).Sum -gt 5MB) { throw 'STOP_ARTIFACT_TOO_LARGE' }
+            $files | Get-FileHash -Algorithm SHA256 |
+              ForEach-Object { $_.Hash + '  ' + [IO.Path]::GetFileName($_.Path) } |
+              Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
+          }
+      - name: Upload public metadata or compile evidence
+        if: ${{ always() && steps.seal.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source-free-mql-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/mql-evidence/acquisition.json
+            ${{ runner.temp }}/mql-evidence/compile.json
+            ${{ runner.temp }}/mql-evidence/HelloWorld.log
+            ${{ runner.temp }}/mql-evidence/HelloWorld.ex5
+            ${{ runner.temp }}/mql-evidence/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
+
