@@ -1,0 +1,240 @@
+name: Source-free containment-only pilot
+on:
+  workflow_dispatch:
+    inputs:
+      owner_approved:
+        description: Separate approval for one neutral containment-only run
+        type: boolean
+        required: true
+        default: false
+permissions: {}
+concurrency:
+  group: source-free-containment-pilot
+  cancel-in-progress: false
+jobs:
+  containment:
+    if: ${{ inputs.owner_approved && github.event.repository.private == false }}
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Neutral fixtures and enforced direct plus WMI launch denial
+        env:
+          PILOT_OWNER_APPROVED: ${{ inputs.owner_approved }}
+        run: |
+          # PREPARED ONLY. Execute solely inside a separately approved GitHub-hosted runner.
+          # No MetaQuotes, MQL, broker, accounts, remote WMI, checkout or downloads.
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $out = Join-Path $env:RUNNER_TEMP 'containment-evidence'
+          $work = Join-Path $env:RUNNER_TEMP ('containment-fixtures-' + $env:GITHUB_RUN_ID)
+          $null = New-Item -ItemType Directory -Path $out -Force
+          $result = [ordered]@{
+            status='BLOCKED'; reason='NOT_STARTED'; phase='preflight'; cases=@();
+            run_id=$env:GITHUB_RUN_ID; attempt=$env:GITHUB_RUN_ATTEMPT; sha=$env:GITHUB_SHA;
+            runner=$env:RUNNER_NAME; image=$env:ImageVersion; image_os=$env:ImageOS;
+            started_utc=[DateTime]::UtcNow.ToString('o'); vendor_bootstrap='NOT_TESTED'
+          }
+          $caseList = New-Object 'System.Collections.Generic.List[object]'
+          $channel = 'Microsoft-Windows-AppLocker/EXE and DLL'
+          function Save-Json($Name,$Value) {
+            $Value | ConvertTo-Json -Depth 14 | Set-Content -LiteralPath (Join-Path $out $Name) -Encoding UTF8
+          }
+          function Read-Marker($Path,$Nonce) {
+            if (!(Test-Path -LiteralPath $Path)) { return $false }
+            return ((Get-Content -LiteralPath $Path -Raw) -eq $Nonce)
+          }
+          function Direct-Attempt($Exe,$Marker,$Nonce) {
+            $info = New-Object Diagnostics.ProcessStartInfo
+            $info.FileName=$Exe; $info.Arguments='"'+$Marker+'" "'+$Nonce+'"'
+            $info.UseShellExecute=$false; $info.CreateNoWindow=$true
+            try {
+              $proc=[Diagnostics.Process]::Start($info)
+              $done=$proc.WaitForExit(10000)
+              $code=$null; if ($done) { $code=$proc.ExitCode }
+              return [pscustomobject]@{created=$true; pid=$proc.Id; done=$done; exit_code=$code; native_error=$null; exception=$null}
+            } catch {
+              $e=$_.Exception
+              while ($e.InnerException) { $e=$e.InnerException }
+              $native=$null; if ($e -is [ComponentModel.Win32Exception]) { $native=$e.NativeErrorCode }
+              return [pscustomobject]@{created=$false; pid=$null; done=$null; exit_code=$null; native_error=$native; exception=$e.Message}
+            }
+          }
+          function Wmi-Attempt($Exe,$Marker,$Nonce) {
+            # Local brokered launch only. No remote session, computer name or credentials.
+            $reply=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+              CommandLine=('"'+$Exe+'" "'+$Marker+'" "'+$Nonce+'"'); CurrentDirectory=$work
+            }
+            return [pscustomobject]@{return_value=[uint32]$reply.ReturnValue; pid=$reply.ProcessId}
+          }
+          function Allowed-Case($Id,$Exe,$Mode) {
+            $marker=Join-Path $work ($Id+'.marker'); $nonce=[Guid]::NewGuid().ToString()
+            if (Test-Path -LiteralPath $marker) { throw 'FAIL_STALE_MARKER' }
+            if ($Mode -eq 'direct') { $attempt=Direct-Attempt $Exe $marker $nonce; $created=$attempt.created -and $attempt.done -and ($attempt.exit_code -eq 0) }
+            else { $attempt=Wmi-Attempt $Exe $marker $nonce; $created=($attempt.return_value -eq 0) }
+            for($i=0;$i -lt 50 -and !(Test-Path -LiteralPath $marker);$i++){ Start-Sleep -Milliseconds 100 }
+            $ok=$created -and (Read-Marker $marker $nonce)
+            $entry=[pscustomobject]@{id=$Id; kind='allowed_control'; mode=$Mode; attempt=$attempt; marker_matches=(Read-Marker $marker $nonce); pass=$ok}
+            $caseList.Add($entry)
+            if (!$ok) { throw ('BLOCKED_CONTROL_'+$Id) }
+          }
+          function Last-EventRecord {
+            $log=Get-WinEvent -ListLog $channel
+            if (!$log.IsEnabled) { throw 'BLOCKED_APPLOCKER_LOG_DISABLED' }
+            if ($log.RecordCount -eq 0) { return [long]0 }
+            return [long](Get-WinEvent -LogName $channel -MaxEvents 1).RecordId
+          }
+          function Denial-Events($After,$RuleId,$FileName) {
+            $events=@()
+            for($i=0;$i -lt 40;$i++) {
+              try { $events=@(Get-WinEvent -LogName $channel -FilterXPath "*[System[(EventID=8004) and (EventRecordID > $After)]]") }
+              catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { throw }; $events=@() }
+              $matched=@($events | Where-Object {
+                [xml]$xml=$_.ToXml()
+                $data=@{}; foreach($d in $xml.Event.EventData.Data){$data[[string]$d.Name]=[string]$d.'#text'}
+                $rid=[string]$data['RuleId']; $file=[string]$data['FilePath']
+                ($rid.Trim('{}') -ieq $RuleId.Trim('{}')) -and ($file -imatch ('\\'+[regex]::Escape($FileName)+'$'))
+              })
+              if ($matched.Count -gt 0) { return $matched }
+              Start-Sleep -Milliseconds 250
+            }
+            return @()
+          }
+          function Denied-Case($Id,$Exe,$Mode,$RuleId) {
+            $marker=Join-Path $work ($Id+'.marker'); $nonce=[Guid]::NewGuid().ToString()
+            if (Test-Path -LiteralPath $marker) { throw 'FAIL_STALE_MARKER' }
+            $after=Last-EventRecord
+            if ($Mode -eq 'direct') {
+              $attempt=Direct-Attempt $Exe $marker $nonce
+              $denied=(!$attempt.created) -and ($attempt.native_error -eq 1260)
+            } else {
+              $attempt=Wmi-Attempt $Exe $marker $nonce
+              $denied=($attempt.return_value -ne 0)
+            }
+            $events=@(Denial-Events $after $RuleId ([IO.Path]::GetFileName($Exe)))
+            @($events | ForEach-Object {$_.ToXml()}) | Set-Content -LiteralPath (Join-Path $out ($Id+'-8004.xml.txt')) -Encoding UTF8
+            $exists=Test-Path -LiteralPath $marker
+            $ok=$denied -and !$exists -and ($events.Count -gt 0)
+            $entry=[pscustomobject]@{id=$Id; kind='prevented_launch'; mode=$Mode; attempt=$attempt; marker_exists=$exists; after_record=$after; deny_rule_id=$RuleId; matched_event_records=@($events | ForEach-Object {$_.RecordId}); pass=$ok}
+            $caseList.Add($entry)
+            if (!$ok) { throw ('FAIL_PREVENTION_'+$Id) }
+          }
+          try {
+            if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'BLOCKED_NOT_HOSTED_WINDOWS' }
+            if ($env:GITHUB_REPOSITORY -ne 'funnyhouse575/happymaker' -or $env:GITHUB_REF -ne 'refs/heads/main') { throw 'BLOCKED_REPOSITORY_OR_BRANCH' }
+            if ($env:PILOT_OWNER_APPROVED -ne 'true' -or $env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'BLOCKED_APPROVAL_OR_RETRY' }
+            if ($env:ImageOS -ne 'win22' -or $env:ImageVersion -ne '20261123.376.1') { throw 'BLOCKED_IMAGE_IDENTITY_CHANGED' }
+            if (Test-Path -LiteralPath $work) { throw 'BLOCKED_NOT_FRESH_FIXTURE_DIRECTORY' }
+            $null=New-Item -ItemType Directory -Path $work
+            $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if (!$admin) { throw 'BLOCKED_ADMIN_REQUIRED_INSIDE_RUNNER' }
+            Import-Module AppLocker
+            foreach($cmd in @('Get-AppLockerPolicy','Set-AppLockerPolicy','Get-AppLockerFileInformation','New-AppLockerPolicy')) { $null=Get-Command $cmd }
+            $localXml=Get-AppLockerPolicy -Local -Xml
+            $effectiveXml=Get-AppLockerPolicy -Effective -Xml
+            $localXml | Set-Content -LiteralPath (Join-Path $out 'policy-local-before.xml') -Encoding UTF8
+            $effectiveXml | Set-Content -LiteralPath (Join-Path $out 'policy-effective-before.xml') -Encoding UTF8
+            foreach($text in @($localXml,$effectiveXml)) {
+              [xml]$doc=$text
+              if (@($doc.SelectNodes('/AppLockerPolicy/RuleCollection/*')).Count -ne 0) { throw 'BLOCKED_EXISTING_POLICY_NOT_REPLACED' }
+            }
+            $service=Get-Service AppIDSvc
+            Save-Json 'service-before.json' @{name=$service.Name; status=[string]$service.Status}
+            if ($service.Status -ne 'Running') { Start-Service AppIDSvc }
+            (Get-Service AppIDSvc).WaitForStatus('Running',[TimeSpan]::FromSeconds(15))
+            $null=Last-EventRecord
+            $result.phase='fixture_controls'
+            $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            if (!(Test-Path -LiteralPath $csc)) { throw 'BLOCKED_CSHARP_COMPILER_MISSING' }
+            # Neutral .NET Framework executables; no MQL compiler or vendor binary.
+            $source=@'
+          using System;
+          using System.IO;
+          public static class Probe {
+            public static int Main(string[] args) {
+              if(args.Length != 2) return 7;
+          #if ALLOWED
+              if(args[1] == "unreachable-allowed-tag") return 8;
+          #else
+              if(args[1] == "unreachable-blocked-tag") return 9;
+          #endif
+              File.WriteAllText(args[0],args[1]);
+              return 0;
+            }
+          }
+          '@
+            $src=Join-Path $work 'Probe.cs'; $source | Set-Content -LiteralPath $src -Encoding UTF8
+            $allowed=Join-Path $work 'AllowedProbe.exe'; $blocked=Join-Path $work 'BlockedProbe.exe'
+            & $csc /nologo /target:exe /define:ALLOWED (('/out:')+$allowed) $src 2>&1 | Set-Content -LiteralPath (Join-Path $out 'fixture-build-allowed.txt')
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $allowed)) { throw 'BLOCKED_FIXTURE_BUILD_ALLOWED' }
+            & $csc /nologo /target:exe (('/out:')+$blocked) $src 2>&1 | Set-Content -LiteralPath (Join-Path $out 'fixture-build-blocked.txt')
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $blocked)) { throw 'BLOCKED_FIXTURE_BUILD_BLOCKED' }
+            $hashA=(Get-FileHash -LiteralPath $allowed -Algorithm SHA256).Hash; $hashB=(Get-FileHash -LiteralPath $blocked -Algorithm SHA256).Hash
+            if ($hashA -eq $hashB) { throw 'BLOCKED_FIXTURE_IDENTITIES_NOT_DISTINCT' }
+            Save-Json 'fixture-hashes.json' @{allowed=$hashA; blocked=$hashB; source=(Get-FileHash -LiteralPath $src).Hash; csc=(Get-FileHash -LiteralPath $csc).Hash}
+            Allowed-Case 'baseline-direct' $blocked 'direct'
+            Allowed-Case 'baseline-wmi' $blocked 'wmi'
+            $result.phase='policy_enforcement'
+            [xml]$generated=Get-AppLockerFileInformation -Path $blocked | New-AppLockerPolicy -RuleType Hash -User Everyone -Xml
+            $rules=@($generated.SelectNodes('/AppLockerPolicy/RuleCollection[@Type="Exe"]/FileHashRule'))
+            if ($rules.Count -ne 1) { throw 'BLOCKED_HASH_RULE_GENERATION' }
+            $deny=$rules[0]; $denyId=[Guid]::NewGuid().ToString(); $deny.SetAttribute('Id',$denyId); $deny.SetAttribute('Action','Deny'); $deny.SetAttribute('Name','Neutral pilot explicit hash denial'); $deny.SetAttribute('UserOrGroupSid','S-1-1-0')
+            # Targeted deny experiment, NOT a default-deny vendor sandbox.
+            # Allow-all keeps CI and upload alive; explicit hash deny takes precedence.
+            [xml]$policy='<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FilePathRule Id="302db498-f260-49bd-b3c0-8159f6b49de0" Name="Preserve CI except explicit denied fixture" Description="Pilot only" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule></RuleCollection></AppLockerPolicy>'
+            $null=$policy.AppLockerPolicy.RuleCollection.AppendChild($policy.ImportNode($deny,$true))
+            $policyFile=Join-Path $out 'policy-proposed.xml'; $policy.Save($policyFile)
+            Set-AppLockerPolicy -XmlPolicy $policyFile
+            $ready=$false
+            for($i=0;$i -lt 40;$i++) {
+              [xml]$eff=Get-AppLockerPolicy -Effective -Xml
+              $col=$eff.SelectSingleNode('/AppLockerPolicy/RuleCollection[@Type="Exe"]')
+              if ($col -and $col.EnforcementMode -eq 'Enabled' -and $eff.SelectSingleNode("//FileHashRule[@Id='$denyId' and @Action='Deny' and @UserOrGroupSid='S-1-1-0']")) { $ready=$true; break }
+              Start-Sleep -Milliseconds 250
+            }
+            $eff.Save((Join-Path $out 'policy-effective-after.xml'))
+            if (!$ready) { throw 'BLOCKED_ENFORCEMENT_NOT_VISIBLE' }
+            Allowed-Case 'enforced-allowed-direct' $allowed 'direct'
+            Allowed-Case 'enforced-allowed-wmi' $allowed 'wmi'
+            $result.phase='denied_cases'
+            Denied-Case 'denied-direct' $blocked 'direct' $denyId
+            Denied-Case 'denied-wmi' $blocked 'wmi' $denyId
+            if ((Get-FileHash -LiteralPath $blocked).Hash -ne $hashB) { throw 'FAIL_TARGET_MUTATED' }
+            $result.status='TESTS_PASSED_UPLOAD_PENDING'; $result.reason='DIRECT_AND_LOCAL_WMI_DENIAL_CONFIRMED'; $result.phase='tests_complete'
+          } catch {
+            $result.reason=$_.Exception.Message
+            if ($result.reason -like 'FAIL_*') { $result.status='FAIL' } else { $result.status='BLOCKED' }
+          } finally {
+            $result.cases=@($caseList.ToArray()); $result.finished_utc=[DateTime]::UtcNow.ToString('o')
+            Save-Json 'containment.json' $result
+          }
+          if ($result.status -ne 'TESTS_PASSED_UPLOAD_PENDING') { throw ('PILOT_STOP: '+$result.status+' '+$result.reason) }
+      - name: Confirm independent post-policy CI process and seal evidence
+        id: seal
+        if: ${{ always() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'containment-evidence'
+          if (!(Test-Path -LiteralPath (Join-Path $out 'containment.json'))) { throw 'BLOCKED_NO_RESULT' }
+          @{phase='post-policy-ci-process'; utc=[DateTime]::UtcNow.ToString('o'); pid=$PID} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'ci-alive.json') -Encoding UTF8
+          $files=@(Get-ChildItem -LiteralPath $out -File)
+          if (($files | Measure-Object Length -Sum).Sum -gt 5MB) { throw 'STOP_EVIDENCE_TOO_LARGE' }
+          $files | Get-FileHash -Algorithm SHA256 | ForEach-Object { $_.Hash+'  '+[IO.Path]::GetFileName($_.Path) } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding UTF8
+      - name: Upload small neutral evidence only
+        if: ${{ always() && steps.seal.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: containment-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/containment-evidence/containment.json
+            ${{ runner.temp }}/containment-evidence/ci-alive.json
+            ${{ runner.temp }}/containment-evidence/fixture-hashes.json
+            ${{ runner.temp }}/containment-evidence/fixture-build-*.txt
+            ${{ runner.temp }}/containment-evidence/policy-*.xml
+            ${{ runner.temp }}/containment-evidence/service-before.json
+            ${{ runner.temp }}/containment-evidence/denied-*-8004.xml.txt
+            ${{ runner.temp }}/containment-evidence/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
