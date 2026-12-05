@@ -34,7 +34,7 @@ int wmain(int argc,wchar_t** argv){try{
  wchar_t* end=nullptr;unsigned long controller=wcstoul(argv[5],&end,10);if(!end||*end||!controller)throw Failure("Controller PID",ERROR_INVALID_PARAMETER);
  unsigned long long raw=wcstoull(argv[6],&end,16);if(!end||*end||!raw)throw Failure("Canary handle",ERROR_INVALID_PARAMETER);
  unsigned long port=wcstoul(argv[7],&end,10);if(!end||*end||port<1||port>65535)throw Failure("Port",ERROR_INVALID_PARAMETER);
- ProbeReport r;r.pid=GetCurrentProcessId();r.restrictedRun=restricted;auto run=Utf8(id);memcpy(r.runId,run.data(),32);r.context=Observe(GetCurrentProcess());
+ ProbeReport r;r.pid=GetCurrentProcessId();r.restrictedRun=restricted;auto run=Utf8(id);memcpy(r.runId,run.data(),32);EncodeContext(r,Observe(GetCurrentProcess()));
  try {r.readError=ReadSmall(root+L"\\read\\read.txt")==run+"\n"?0:ERROR_INVALID_DATA;}catch(const Failure& e){r.readError=e.code;}
  try {auto text=run+"\n";WriteNew(root+L"\\out\\"+label+L".allowed",text.data(),(DWORD)text.size());}catch(const Failure&e){r.writeError=e.code;}
  r.readOnlyWriteError=OpenError(root+L"\\read\\read.txt",GENERIC_WRITE);

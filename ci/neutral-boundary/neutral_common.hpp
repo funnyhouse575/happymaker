@@ -14,6 +14,7 @@
 #include <bcrypt.h>
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <cwctype>
 #include <cwchar>
@@ -68,12 +69,29 @@ inline DWORD OpenError(const std::wstring& p,DWORD access){Handle f(CreateFileW(
 #pragma pack(push,1)
 struct ProbeReport {
  DWORD magic=0x524E4231,version=1,pid=0;char runId[33]{};DWORD restrictedRun=0;
- Context context{};
+ BYTE context[24]{};
  DWORD readError=0,writeError=0,readOnlyWriteError=0,denyReadError=0,denyWriteError=0,profileReadError=0,evidenceReadError=0;
  DWORD inheritedHandleError=0,privilegedHandleError=0,environmentMatches=0;
  DWORD directCreated=0,directError=0,relayCreated=0,relayError=0,networkError=0,networkInitError=0,networkAttempted=0;
 };
 #pragma pack(pop)
 static_assert(sizeof(DWORD)==4,"DWORD layout");
+static_assert(sizeof(Context)==24,"Aligned context fields");
+static_assert(alignof(Context)>=alignof(DWORD),"Runtime context alignment");
+static_assert(alignof(ProbeReport)==1,"Packed report wire alignment");
+static_assert(offsetof(ProbeReport,restrictedRun)==45,"Probe report restricted flag offset");
+static_assert(offsetof(ProbeReport,context)==49,"Probe report context wire offset");
+static_assert(offsetof(ProbeReport,readError)==73,"Probe report observation offset");
 static_assert(sizeof(ProbeReport)==141,"Probe report ABI v1");
+inline void EncodeContext(ProbeReport& report,const Context& value){
+ const DWORD words[6]={value.error,value.isAppContainer,value.capabilities,value.integrity,value.elevated,value.childRestricted};
+ static_assert(sizeof(words)==sizeof(report.context),"Context wire bytes");
+ std::memcpy(report.context,words,sizeof(words));
+}
+inline Context DecodeContext(const ProbeReport& report){
+ DWORD words[6]{};
+ static_assert(sizeof(words)==sizeof(report.context),"Context wire bytes");
+ std::memcpy(words,report.context,sizeof(words));
+ Context value{};value.error=words[0];value.isAppContainer=words[1];value.capabilities=words[2];value.integrity=words[3];value.elevated=words[4];value.childRestricted=words[5];return value;
+}
 }
