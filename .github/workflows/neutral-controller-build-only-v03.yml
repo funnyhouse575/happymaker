@@ -1,0 +1,239 @@
+name: Neutral controller build only V0.3
+'on':
+  workflow_dispatch:
+    inputs:
+      owner_approved:
+        description: Separate owner approval for one neutral V0.3 build-only run
+        required: true
+        type: boolean
+        default: false
+      free_storage_confirmed:
+        description: Owner checked free runner eligibility and sufficient included artifact storage
+        required: true
+        type: boolean
+        default: false
+      mode:
+        description: Build only; no output execution
+        required: true
+        type: choice
+        options:
+          - build_only
+        default: build_only
+      expected_commit:
+        description: Full approved main commit SHA containing V0.3 workflow and three pinned existing neutral sources
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: neutral-controller-build-only-v03
+  cancel-in-progress: false
+jobs:
+  build:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'funnyhouse575/happymaker' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.run_number == 1 && github.run_attempt == 1 && inputs.owner_approved && inputs.free_storage_confirmed && inputs.mode == 'build_only' }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Gate exact approval and runner identity
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_COMMIT -notmatch '^[0-9a-fA-F]{40}$' -or $env:EXPECTED_COMMIT.ToLowerInvariant() -ne $env:GITHUB_SHA) { throw 'STOP: exact approved commit mismatch' }
+          if ($env:GITHUB_RUN_NUMBER -ne '1' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_REF -ne 'refs/heads/main') { throw 'STOP: branch/rerun mismatch' }
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:ImageOS -ne 'win22' -or -not $env:ImageVersion) { throw 'STOP: runner identity unavailable/mismatch' }
+          $out = Join-Path $env:RUNNER_TEMP 'neutral-build-v03-evidence'
+          if (Test-Path -LiteralPath $out) { throw 'STOP: stale evidence directory' }
+          New-Item -ItemType Directory -Path $out | Out-Null
+          [ordered]@{ repository=$env:GITHUB_REPOSITORY; commit=$env:GITHUB_SHA; branch=$env:GITHUB_REF; run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT; ImageOS=$env:ImageOS; ImageVersion=$env:ImageVersion; runner_os=$env:RUNNER_OS; runner_arch=$env:RUNNER_ARCH; workflow_invokes_outputs=$false } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'gate.json') -Encoding utf8
+      - name: Checkout only approved neutral files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+          GIT_CONFIG_KEY_1: core.eol
+          GIT_CONFIG_VALUE_1: lf
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          fetch-tags: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/neutral-controller-build-only-v03.yml
+            /ci/neutral-boundary/neutral_controller.cpp
+            /ci/neutral-boundary/neutral_probe.cpp
+            /ci/neutral-boundary/neutral_common.hpp
+      - name: Compile neutral targets and capture evidence only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:VSLANG='1033'
+          $out = Join-Path $env:RUNNER_TEMP 'neutral-build-v03-evidence'
+          $obj = Join-Path $env:RUNNER_TEMP 'neutral-build-v03-objects'
+          $targets = [System.Collections.Generic.List[object]]::new()
+          $failure = $null
+          $sourceHashes = @()
+          try {
+            if (-not (Test-Path -LiteralPath $out -PathType Container) -or (Test-Path -LiteralPath $obj)) { throw 'STOP: missing gate/stale object directory' }
+            New-Item -ItemType Directory -Path $obj | Out-Null
+            $src = Join-Path $env:GITHUB_WORKSPACE 'ci/neutral-boundary'
+            $pins = [ordered]@{
+              'neutral_controller.cpp'='05BB427E4DD00D14C739188BD42AFF379057E54EFA00BCD4191E24CAE512567A'
+              'neutral_probe.cpp'='3D2015A969885D8C928AD83D9C0F340CBBCB7EF251086969AC2C96AFF6D2ED92'
+              'neutral_common.hpp'='B34B6A2D7B903CAE13E72682AA1D3BF4EF05945E5B4AD90D6687E134649E72D1'
+            }
+            if (@(Get-ChildItem -LiteralPath $src -Force).Count -ne 3) { throw 'STOP: unexpected source file set' }
+            foreach ($name in $pins.Keys) {
+              $p = Join-Path $src $name
+              $f = Get-Item -LiteralPath $p
+              if ($f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'STOP: source type/reparse mismatch' }
+              $actual = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
+              if ($actual -ne $pins[$name]) { throw "STOP: pinned source mismatch: $name" }
+              $sourceHashes += [ordered]@{ path="ci/neutral-boundary/$name"; sha256=$actual; bytes=$f.Length }
+            }
+            $sourceHashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'source_hashes.json') -Encoding utf8
+            $snap = Join-Path $out 'source'
+            New-Item -ItemType Directory -Path $snap | Out-Null
+            foreach ($name in $pins.Keys) { Copy-Item -LiteralPath (Join-Path $src $name) -Destination (Join-Path $snap $name) }
+            $workflowPath = Join-Path $env:GITHUB_WORKSPACE '.github/workflows/neutral-controller-build-only-v03.yml'
+            [ordered]@{path='.github/workflows/neutral-controller-build-only-v03.yml';sha256=(Get-FileHash -LiteralPath $workflowPath -Algorithm SHA256).Hash} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'workflow_identity.json') -Encoding utf8
+            $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+            if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'STOP: preinstalled vswhere unavailable' }
+            $vsJson = @(& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json) -join ' '
+            if ($LASTEXITCODE -ne 0) { throw 'STOP: vswhere query failed' }
+            $instances = @($vsJson | ConvertFrom-Json)
+            if ($instances.Count -ne 1) { throw 'STOP: suitable preinstalled VS2022 unavailable' }
+            $vs = [string]$instances[0].installationPath
+            $vsRoot = 'C:\Program Files\Microsoft Visual Studio\2022\'
+            if (-not $vs.StartsWith($vsRoot,[StringComparison]::OrdinalIgnoreCase)) { throw 'STOP: unexpected VS installation root' }
+            $dev = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+            if (-not (Test-Path -LiteralPath $dev -PathType Leaf)) { throw 'STOP: missing developer environment' }
+            # The raw environment is captured in memory only, NEVER logged or uploaded.
+            $setupCommand = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 >nul && set' -f $dev
+            $setup = @(& "$env:SystemRoot\System32\cmd.exe" /d /c $setupCommand 2>&1)
+            if ($LASTEXITCODE -ne 0) { throw 'STOP: developer environment initialization failed' }
+            $allowed = @('PATH','INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','UCRTVersion','UniversalCRTSdkDir','VCToolsVersion','VCToolsInstallDir','VSINSTALLDIR','VCINSTALLDIR','VSCMD_ARG_HOST_ARCH','VSCMD_ARG_TGT_ARCH')
+            foreach ($line in $setup) {
+              if ([string]$line -match '^([^=]+)=(.*)$' -and $Matches[1] -in $allowed) { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
+            }
+            $setup = $null
+            foreach ($name in @('CL','_CL_','LINK','_LINK_')) { [Environment]::SetEnvironmentVariable($name,$null,'Process') }
+            if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VSCMD_ARG_HOST_ARCH -ne 'x64') { throw 'STOP: architecture mismatch' }
+            if (-not $env:VCToolsVersion -or -not $env:VCToolsInstallDir) { throw 'STOP: selected VC tool identity missing' }
+            $vcRoot = [IO.Path]::GetFullPath([string]$env:VCToolsInstallDir).TrimEnd('\')
+            $expectedVcRoot = [IO.Path]::GetFullPath((Join-Path $vs ('VC/Tools/MSVC/'+$env:VCToolsVersion))).TrimEnd('\')
+            if (-not [string]::Equals($vcRoot,$expectedVcRoot,[StringComparison]::OrdinalIgnoreCase)) { throw 'STOP: VC tool root does not match selected VS/toolset' }
+            $toolBin = Join-Path $vcRoot 'bin/HostX64/x64'
+            $cl = [IO.Path]::GetFullPath((Join-Path $toolBin 'cl.exe'))
+            $link = [IO.Path]::GetFullPath((Join-Path $toolBin 'link.exe'))
+            $toolSelection = @()
+            foreach ($toolName in @('cl.exe','link.exe')) {
+              $selectedPath = if ($toolName -eq 'cl.exe') { $cl } else { $link }
+              $candidatePaths = @(Get-Command -Name $toolName -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { [IO.Path]::GetFullPath([string]$_.Source) })
+              $matchingPaths = @($candidatePaths | Where-Object { [string]::Equals($_,$selectedPath,[StringComparison]::OrdinalIgnoreCase) })
+              $toolSelection += [ordered]@{name=$toolName;selected_path=$selectedPath;candidate_paths=$candidatePaths;selected_match_count=$matchingPaths.Count;path_precedence_match=($candidatePaths.Count -gt 0 -and [string]::Equals($candidatePaths[0],$selectedPath,[StringComparison]::OrdinalIgnoreCase));exists=(Test-Path -LiteralPath $selectedPath -PathType Leaf)}
+            }
+            [ordered]@{schema='NEUTRAL_TOOL_SELECTION_V0_3';vc_root=$vcRoot;selection=$toolSelection} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'tool_selection.json') -Encoding utf8
+            foreach ($selected in $toolSelection) {
+              if ($selected.selected_match_count -ne 1 -or -not $selected.path_precedence_match -or -not $selected.exists) { throw ('STOP: unique canonical tool selection not established: '+$selected.name) }
+              if ((Get-Item -LiteralPath $selected.selected_path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('STOP: selected tool is a reparse file: '+$selected.name) }
+            }
+            $sdkVersion = ([string]$env:WindowsSDKVersion).TrimEnd('\')
+            $toolEvidence = [ordered]@{ schema='NEUTRAL_TOOLCHAIN_IDENTITY_V0_3';phase='SELECTED_BEFORE_SDK_GATE';ImageVersion=$env:ImageVersion;ImageOS=$env:ImageOS;visual_studio_version=$instances[0].installationVersion;visual_studio_path=$vs;vc_tools_version=$env:VCToolsVersion;sdk_version=$sdkVersion;sdk_root=$env:WindowsSdkDir;ucrt_version=$env:UCRTVersion;ucrt_root=$env:UniversalCRTSdkDir;compiler_path=$cl;linker_path=$link;tools=@();sdk_files=@() }
+            $toolEvidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'toolchain_identity.json') -Encoding utf8
+            foreach ($p in @($vswhere,$dev,$cl,$link)) {
+              $f=Get-Item -LiteralPath $p
+              $sig=Get-AuthenticodeSignature -LiteralPath $p
+              $toolEvidence.tools += [ordered]@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash;file_version=$f.VersionInfo.FileVersion;signature_status=[string]$sig.Status;signer=$(if($sig.SignerCertificate){$sig.SignerCertificate.Subject}else{$null})}
+              $toolEvidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'toolchain_identity.json') -Encoding utf8
+              if ($p -eq $cl -or $p -eq $link) {
+                if ([string]$sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation,') { throw ('STOP: selected compiler/linker Microsoft signature not established: '+$p) }
+              }
+            }
+            if (-not $sdkVersion -or -not $env:WindowsSdkDir) { throw 'STOP: SDK identity missing' }
+            $sdkFiles = @('um/Windows.h','um/userenv.h','shared/bcrypt.h','um/winsock2.h','shared/winerror.h','ucrt/stdio.h') | ForEach-Object {Join-Path $env:WindowsSdkDir "Include/$sdkVersion/$_"}
+            $sdkFiles += @('kernel32.lib','Advapi32.lib','bcrypt.lib','Userenv.lib','Ole32.lib','Ws2_32.lib') | ForEach-Object {Join-Path $env:WindowsSdkDir "Lib/$sdkVersion/um/x64/$_"}
+            $sdkFiles += Join-Path $env:WindowsSdkDir "Lib/$sdkVersion/ucrt/x64/libucrt.lib"
+            $sdkPresence = @(foreach ($p in $sdkFiles) {
+              $present=$null; $probeError=$null
+              try { $present=[bool](Test-Path -LiteralPath $p -PathType Leaf -ErrorAction Stop) } catch { $probeError=$_.Exception.Message }
+              [ordered]@{path=$p;exists=$present;probe_error=$probeError}
+            })
+            $sdkMissing = @($sdkPresence | Where-Object { $_.exists -eq $false })
+            $sdkUnknown = @($sdkPresence | Where-Object { $null -eq $_.exists })
+            $sdkPreflight = [ordered]@{schema='NEUTRAL_SDK_PREFLIGHT_V0_3';ImageVersion=$env:ImageVersion;toolchain_identity_reference='toolchain_identity.json';sdk_root=$env:WindowsSdkDir;sdk_version=$sdkVersion;ucrt_root=$env:UniversalCRTSdkDir;ucrt_version=$env:UCRTVersion;expected_count=13;checked_count=$sdkPresence.Count;paths=$sdkPresence;missing_paths=@($sdkMissing | ForEach-Object {$_.path});probe_error_paths=@($sdkUnknown | ForEach-Object {$_.path})}
+            $sdkPreflight | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'sdk_preflight.json') -Encoding utf8
+            if ($sdkPresence.Count -ne 13) { throw 'STOP: SDK presence inventory incomplete; see sdk_preflight.json' }
+            if ($sdkMissing.Count -gt 0 -or $sdkUnknown.Count -gt 0) { throw ('STOP: required preinstalled SDK component missing or unverified; missing: '+(($sdkMissing | ForEach-Object {$_.path}) -join '; ')+'; probe errors: '+(($sdkUnknown | ForEach-Object {$_.path}) -join '; ')) }
+            foreach ($p in $sdkFiles) { $toolEvidence.sdk_files += [ordered]@{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash} }
+            $toolEvidence.phase='SDK_VERIFIED'
+            $toolEvidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'toolchain_identity.json') -Encoding utf8
+            foreach ($name in @('neutral_controller','neutral_probe')) {
+              $source=Join-Path $src ($name+'.cpp')
+              $exe=Join-Path $out ($name+'.exe')
+              $object=Join-Path $obj ($name+'.obj')
+              $log=Join-Path $out ($name+'.build.log')
+              $compileArgs=@('/Bv','/std:c++17','/EHsc','/W4','/O2','/MT','/GS','/guard:cf','/utf-8','/FC','/DUNICODE','/D_UNICODE','/D_WIN32_WINNT=0x0A00','/DWINVER=0x0A00',('/I'+$src),('/Fo'+$object),('/Fe'+$exe),$source,'/link','/INCREMENTAL:NO','/DYNAMICBASE','/NXCOMPAT','/GUARD:CF','/SUBSYSTEM:CONSOLE')
+              $command=[ordered]@{target=$name;executable=$cl;arguments=$compileArgs;status='NOT_ATTEMPTED';exit_code=$null;warnings=$null;errors=$null;binary_sha256=$null;binary_bytes=$null;linker_path=$link;linker_version_reported=$null}
+              $targets.Add($command)
+              ConvertTo-Json -InputObject @($targets.ToArray()) -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'build_commands.json') -Encoding utf8
+              $command.status='STARTED'
+              & $cl @compileArgs 2>&1 | Tee-Object -FilePath $log
+              $exit=$LASTEXITCODE
+              $text=Get-Content -LiteralPath $log -Raw
+              $command.exit_code=$exit
+              $command.warnings=[regex]::Matches($text,'(?im)\bwarning\s+(?:C|D|LNK)\d+').Count
+              $command.errors=[regex]::Matches($text,'(?im)\b(?:fatal\s+)?error\s+(?:C|D|LNK)\d+').Count
+              if ($exit -ne 0 -or $command.errors -gt 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-Item -LiteralPath $exe).Length -le 0) { $command.status='FAILED';throw "STOP: first compilation failure: $name" }
+              $linkerReport = [regex]::Matches($text,('(?im)^\s*'+[regex]::Escape($link)+':\s+Version\s+(\S+)'))
+              if ($linkerReport.Count -ne 1) { $command.status='FAILED';throw 'STOP: /Bv does not identify the selected canonical linker exactly once' }
+              $command.linker_version_reported=$linkerReport[0].Groups[1].Value
+              $command.status='COMPILED'
+              $command.binary_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+              $command.binary_bytes=(Get-Item -LiteralPath $exe).Length
+            }
+            foreach ($name in $pins.Keys) { if ((Get-FileHash -LiteralPath (Join-Path $src $name) -Algorithm SHA256).Hash -ne $pins[$name]) { throw 'STOP: source changed during compilation' } }
+          } catch { $failure=$_.Exception.Message }
+          finally {
+            if (Test-Path -LiteralPath $out -PathType Container) {
+              ConvertTo-Json -InputObject @($targets.ToArray()) -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'build_commands.json') -Encoding utf8
+              [ordered]@{schema='NEUTRAL_CI_BUILD_V0_3';repository=$env:GITHUB_REPOSITORY;commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;ImageVersion=$env:ImageVersion;targets=@($targets.ToArray());failure=$failure;workflow_invokes_outputs=$false;runtime_verification='NOT_EXECUTED';mechanism_status='NOT_TESTED'} | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $out 'build_results.json') -Encoding utf8
+            }
+          }
+          if ($failure) { throw $failure }
+      - name: Prepare bounded evidence manifest
+        id: evidence
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'neutral-build-v03-evidence'
+          if (-not (Test-Path -LiteralPath $out -PathType Container)) { throw 'STOP: no evidence to export' }
+          $files=@(Get-ChildItem -LiteralPath $out -File -Recurse)
+          if (($files | Measure-Object Length -Sum).Sum -gt 20MB) { throw 'STOP: artifact cap exceeded; do not upload' }
+          $records=@($files | Sort-Object FullName | ForEach-Object {[ordered]@{path=[IO.Path]::GetRelativePath($out,$_.FullName).Replace('\','/');bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}})
+          [ordered]@{schema='NEUTRAL_CI_ARTIFACT_MANIFEST_V0_3';repository=$env:GITHUB_REPOSITORY;commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;files=$records;not_an_execution_attestation=$true} | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'artifact_manifest.json') -Encoding utf8
+          $lines=@(Get-ChildItem -LiteralPath $out -File -Recurse | Sort-Object FullName | ForEach-Object {((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)+'  '+[IO.Path]::GetRelativePath($out,$_.FullName).Replace('\','/')})
+          $lines | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
+          if ((Get-ChildItem -LiteralPath $out -File -Recurse | Measure-Object Length -Sum).Sum -gt 25MB) { throw 'STOP: final artifact size cap exceeded' }
+          'export_ready=true' >> $env:GITHUB_OUTPUT
+      - name: Upload inert build artifacts and logs
+        id: upload
+        if: ${{ always() && steps.evidence.outputs.export_ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: neutral-build-only-v03-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/neutral-build-v03-evidence/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6
+          include-hidden-files: false
+          overwrite: false
+          archive: true
